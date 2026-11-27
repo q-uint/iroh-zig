@@ -120,7 +120,6 @@ fn rustTriple(t: std.Target) ?[]const u8 {
     return switch (t.os.tag) {
         .macos => switch (t.cpu.arch) {
             .aarch64 => "aarch64-apple-darwin",
-            .x86_64 => "x86_64-apple-darwin",
             else => null,
         },
         .linux => switch (t.cpu.arch) {

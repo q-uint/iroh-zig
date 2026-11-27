@@ -4,7 +4,8 @@ Zig bindings for [iroh](https://github.com/n0-computer/iroh), built on
 [iroh-c-ffi](https://github.com/n0-computer/iroh-c-ffi). Early development.
 
 Requires Zig 0.17.1 and `cargo` (iroh-c-ffi is built from source for now).
-Supports macOS and Linux on aarch64 and x86_64, with glibc 2.28+ or musl.
+Supports macOS on aarch64, and Linux on aarch64 and x86_64 with glibc 2.28+
+or musl.
 
 ## Usage
 
