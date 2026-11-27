@@ -143,7 +143,6 @@ fn linkSystemDeps(mod: *std.Build.Module, t: std.Target) void {
             mod.linkFramework("SecurityFoundation", .{});
             mod.linkFramework("SystemConfiguration", .{});
             mod.linkSystemLibrary("objc", .{});
-            mod.linkSystemLibrary("iconv", .{});
         },
         .linux => mod.linkSystemLibrary("unwind", .{}),
         else => {},
