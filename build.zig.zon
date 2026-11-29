@@ -11,6 +11,31 @@
             .hash = "N-V-__8AAKhdBAAc1DHcz9F-EdlBDM6ThSHUQmzZ8MTCYpsw",
             .lazy = true,
         },
+        .iroh_c_ffi_aarch64_macos = .{
+            .url = "https://github.com/q-uint/iroh-zig/releases/download/ffi-v0.1.0/iroh_c_ffi-aarch64-macos.tar.gz",
+            .hash = "N-V-__8AAOiwpwSwynTnAW2p5P-iAS92ToBE0YO3RczquoWN",
+            .lazy = true,
+        },
+        .iroh_c_ffi_x86_64_linux_gnu = .{
+            .url = "https://github.com/q-uint/iroh-zig/releases/download/ffi-v0.1.0/iroh_c_ffi-x86_64-linux-gnu.tar.gz",
+            .hash = "N-V-__8AACbyjAblQ41Db1dsvD_6dvSWFW_fOjacDwemNBjh",
+            .lazy = true,
+        },
+        .iroh_c_ffi_aarch64_linux_gnu = .{
+            .url = "https://github.com/q-uint/iroh-zig/releases/download/ffi-v0.1.0/iroh_c_ffi-aarch64-linux-gnu.tar.gz",
+            .hash = "N-V-__8AAI7quAbR8J71II468kGlB_w7fmSpxyRbQl8Tqg5i",
+            .lazy = true,
+        },
+        .iroh_c_ffi_x86_64_linux_musl = .{
+            .url = "https://github.com/q-uint/iroh-zig/releases/download/ffi-v0.1.0/iroh_c_ffi-x86_64-linux-musl.tar.gz",
+            .hash = "N-V-__8AAFo0jAYg5mx9pSSVFK-TaYE-dHjRM34iTOMPil9U",
+            .lazy = true,
+        },
+        .iroh_c_ffi_aarch64_linux_musl = .{
+            .url = "https://github.com/q-uint/iroh-zig/releases/download/ffi-v0.1.0/iroh_c_ffi-aarch64-linux-musl.tar.gz",
+            .hash = "N-V-__8AAK42uQYcWQcoZTzV2YDWrlVC2o2ZBFxyAyezOYUM",
+            .lazy = true,
+        },
     },
     .minimum_zig_version = "0.17.1",
     .paths = .{

@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
         bool,
         "iroh-from-source",
         "Build libiroh_c_ffi from source with cargo instead of using a prebuilt archive",
-    ) orelse !hasPrebuilt(target.result);
+    ) orelse (prebuiltName(target.result) == null);
 
     // `null` means a lazy dependency still has to be fetched. The build runner
     // fetches it and re-runs this function.
@@ -103,17 +103,38 @@ fn ffiFromSource(b: *std.Build, target: std.Build.ResolvedTarget) ?Ffi {
     };
 }
 
-/// Prebuilt archives are not published yet. Once they are, each target gets a
-/// lazy dependency in build.zig.zon and this picks the matching one.
-fn ffiPrebuilt(_: *std.Build, t: std.Target) ?Ffi {
-    std.debug.panic(
+/// Uses the archive from the ffi-v* GitHub release that matches the target.
+fn ffiPrebuilt(b: *std.Build, t: std.Target) ?Ffi {
+    const name = prebuiltName(t) orelse std.debug.panic(
         "no prebuilt libiroh_c_ffi for {t}-{t}-{t}; pass -Diroh-from-source=true",
         .{ t.cpu.arch, t.os.tag, t.abi },
     );
+    const dep = b.lazyDependency(name, .{}) orelse return null;
+    return .{
+        .lib = dep.path("libiroh_c_ffi.a"),
+        .header = dep.path("irohnet.h"),
+    };
 }
 
-fn hasPrebuilt(_: std.Target) bool {
-    return false;
+/// The gnu archives link against glibc 2.28, so older glibc targets have to
+/// build from source.
+fn prebuiltName(t: std.Target) ?[]const u8 {
+    return switch (t.os.tag) {
+        .macos => switch (t.cpu.arch) {
+            .aarch64 => "iroh_c_ffi_aarch64_macos",
+            else => null,
+        },
+        .linux => if (t.abi.isMusl()) switch (t.cpu.arch) {
+            .aarch64 => "iroh_c_ffi_aarch64_linux_musl",
+            .x86_64 => "iroh_c_ffi_x86_64_linux_musl",
+            else => null,
+        } else if (t.abi.isGnu() and t.os.version_range.linux.glibc.order(.{ .major = 2, .minor = 28, .patch = 0 }) != .lt) switch (t.cpu.arch) {
+            .aarch64 => "iroh_c_ffi_aarch64_linux_gnu",
+            .x86_64 => "iroh_c_ffi_x86_64_linux_gnu",
+            else => null,
+        } else null,
+        else => null,
+    };
 }
 
 fn rustTriple(t: std.Target) ?[]const u8 {
