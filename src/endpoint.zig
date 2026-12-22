@@ -1,292 +1,199 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 const c = @import("c");
-const util = @import("util.zig");
-const SecretKey = @import("key.zig").SecretKey;
-const addr_mod = @import("addr.zig");
-const AddrError = addr_mod.AddrError;
-const EndpointAddr = addr_mod.EndpointAddr;
-const stream = @import("stream.zig");
-const SendStream = stream.SendStream;
-const RecvStream = stream.RecvStream;
-const BiStream = stream.BiStream;
+const root = @import("root.zig");
+const Error = root.Error;
+const Diagnostics = root.Diagnostics;
+const op = @import("op.zig");
+const Runtime = op.Runtime;
+const Connection = @import("connection.zig").Connection;
+const key = @import("key.zig");
+const PublicKey = key.PublicKey;
+const SecretKey = key.SecretKey;
 
-pub const Error = error{
-    BindFailed,
-    AcceptFailed,
-    AcceptUniFailed,
-    AcceptBiFailed,
-    OpenUniFailed,
-    OpenBiFailed,
-    ConnectFailed,
-    AddrFailed,
-    SendFailed,
-    ReadFailed,
-    Timeout,
-    CloseFailed,
-    /// An incoming connection failed before the handshake. Usually safe to log and ignore.
-    IncomingFailed,
-    ConnectionTypeFailed,
+/// How to reach an endpoint.
+pub const EndpointAddr = struct {
+    id: PublicKey,
+    /// `ip:port`
+    ip_addrs: []const []const u8 = &.{},
+    relay_urls: []const []const u8 = &.{},
+
+    pub const max_addrs = 64;
+
+    /// Only for addresses returned by `Endpoint.addr`.
+    pub fn deinit(a: EndpointAddr, gpa: Allocator) void {
+        freeStrings(gpa, a.ip_addrs);
+        freeStrings(gpa, a.relay_urls);
+    }
 };
 
-pub fn check(r: c.EndpointResult_t) Error!void {
-    return switch (r) {
-        c.ENDPOINT_RESULT_OK => {},
-        c.ENDPOINT_RESULT_BIND_ERROR => error.BindFailed,
-        c.ENDPOINT_RESULT_ACCEPT_FAILED => error.AcceptFailed,
-        c.ENDPOINT_RESULT_ACCEPT_UNI_FAILED => error.AcceptUniFailed,
-        c.ENDPOINT_RESULT_ACCEPT_BI_FAILED => error.AcceptBiFailed,
-        c.ENDPOINT_RESULT_CONNECT_UNI_ERROR => error.OpenUniFailed,
-        c.ENDPOINT_RESULT_CONNECT_BI_ERROR => error.OpenBiFailed,
-        c.ENDPOINT_RESULT_CONNECT_ERROR => error.ConnectFailed,
-        c.ENDPOINT_RESULT_ADDR_ERROR => error.AddrFailed,
-        c.ENDPOINT_RESULT_SEND_ERROR => error.SendFailed,
-        c.ENDPOINT_RESULT_READ_ERROR => error.ReadFailed,
-        c.ENDPOINT_RESULT_TIMEOUT => error.Timeout,
-        c.ENDPOINT_RESULT_CLOSE_ERROR => error.CloseFailed,
-        c.ENDPOINT_RESULT_INCOMING_ERROR => error.IncomingFailed,
-        c.ENDPOINT_RESULT_CONNECTION_TYPE_ERROR => error.ConnectionTypeFailed,
-        else => unreachable,
-    };
+pub fn freeStrings(gpa: Allocator, list: []const []const u8) void {
+    for (list) |s| gpa.free(s);
+    gpa.free(list);
 }
 
-pub const RelayMode = enum(u8) {
-    disabled = c.RELAY_MODE_DISABLED,
-    default = c.RELAY_MODE_DEFAULT,
-};
+fn takeStrings(gpa: Allocator, s: *c.irohz_strings) Allocator.Error![]const []const u8 {
+    defer c.irohz_strings_free(s);
+    const list = try gpa.alloc([]const u8, c.irohz_strings_len(s));
+    var n: usize = 0;
+    errdefer {
+        for (list[0..n]) |item| gpa.free(item);
+        gpa.free(list);
+    }
+    while (n < list.len) : (n += 1) {
+        list[n] = try gpa.dupe(u8, std.mem.span(c.irohz_strings_get(s, n)));
+    }
+    return list;
+}
 
-pub const Discovery = enum(u8) {
-    none = c.DISCOVERY_CONFIG_NONE,
-    dns = c.DISCOVERY_CONFIG_D_N_S,
-    mdns = c.DISCOVERY_CONFIG_MDNS,
-    all = c.DISCOVERY_CONFIG_ALL,
-};
+fn byteList(out: []c.irohz_bytes, list: []const []const u8, what: []const u8, diag: ?*Diagnostics) Error![]c.irohz_bytes {
+    if (list.len > out.len) {
+        if (diag) |d| {
+            const msg = std.fmt.bufPrint(&d.buf, "too many {s}, at most {d}", .{ what, out.len }) catch &d.buf;
+            d.len = msg.len;
+        }
+        return error.InvalidArgument;
+    }
+    for (list, 0..) |s, i| out[i] = op.bytes(s);
+    return out[0..list.len];
+}
 
-/// A bound iroh endpoint. Release it with `deinit`.
 pub const Endpoint = struct {
-    handle: *c.Endpoint_t,
+    rt: Runtime,
+    handle: *c.irohz_endpoint,
 
-    pub const Options = struct {
-        relay_mode: RelayMode = .default,
-        discovery: Discovery = .none,
-        alpns: []const []const u8 = &.{},
-        /// Taken over by `bind`, also when it fails. A new key is generated when null.
-        secret_key: ?SecretKey = null,
-        /// `ip:port`, e.g. `0.0.0.0:0`. Port 0 picks a free port. Binding
-        /// fails if the port is taken.
-        bind_v4: ?[:0]const u8 = null,
-        /// `[ip]:port`, e.g. `[::]:0`.
-        bind_v6: ?[:0]const u8 = null,
+    pub const max_alpns = 16;
+
+    pub const Relay = union(enum) {
+        disabled,
+        /// n0's production relays.
+        default,
+        /// n0's staging relays.
+        staging,
+        custom: []const []const u8,
     };
 
-    /// Binds a new endpoint. Blocks the current thread.
-    pub fn bind(opts: Options) (Error || AddrError)!Endpoint {
-        var cfg = c.endpoint_config_default();
-        defer c.endpoint_config_free(cfg);
-        cfg.relay_mode = @intFromEnum(opts.relay_mode);
-        cfg.discovery_cfg = @intFromEnum(opts.discovery);
-        if (opts.secret_key) |sk| c.endpoint_config_add_secret_key(&cfg, sk.handle);
-        for (opts.alpns) |alpn| c.endpoint_config_add_alpn(&cfg, util.sliceRef(alpn));
+    /// The defaults match iroh's `N0` preset.
+    pub const AddressLookup = struct {
+        /// Publish and resolve addresses through n0's DNS.
+        n0_dns: bool = true,
+        /// Find endpoints on the local network.
+        mdns: bool = false,
+    };
 
-        // endpoint_bind takes over both addresses.
-        const v4 = if (opts.bind_v4) |s| try parseV4(s) else null;
-        const v6 = if (opts.bind_v6) |s| parseV6(s) catch |err| {
-            if (v4) |p| c.socket_addr_v4_free(p);
-            return err;
-        } else null;
+    pub const Options = struct {
+        alpns: []const []const u8 = &.{},
+        /// `ip:port`. Binds the unspecified address of the family when null.
+        bind_v4: ?[:0]const u8 = null,
+        bind_v6: ?[:0]const u8 = null,
+        /// A new key is generated when null. iroh keeps its own copy, which it
+        /// wipes when the endpoint is freed.
+        secret_key: ?*const SecretKey = null,
+        relay: Relay = .default,
+        address_lookup: AddressLookup = .{},
+    };
 
-        const h: ?*c.Endpoint_t = c.endpoint_default();
-        errdefer c.endpoint_free(h);
-        try check(c.endpoint_bind(&cfg, v4, v6, &h));
-        return .{ .handle = h.? };
+    pub fn bind(rt: Runtime, io: Io, opts: Options, diag: ?*Diagnostics) Error!Endpoint {
+        var alpns: [max_alpns]c.irohz_bytes = undefined;
+        const alpn_list = try byteList(&alpns, opts.alpns, "alpns", diag);
+        var relays: [EndpointAddr.max_addrs]c.irohz_bytes = undefined;
+        const relay_list = try byteList(&relays, switch (opts.relay) {
+            .custom => |urls| urls,
+            else => &.{},
+        }, "relay urls", diag);
+        const copts: c.irohz_bind_options = .{
+            .alpns = alpn_list.ptr,
+            .alpns_len = alpn_list.len,
+            .bind_v4 = if (opts.bind_v4) |a| a.ptr else null,
+            .bind_v6 = if (opts.bind_v6) |a| a.ptr else null,
+            .secret_key = if (opts.secret_key) |k| &k.bytes else null,
+            .relay_mode = switch (opts.relay) {
+                .disabled => c.IROHZ_RELAY_DISABLED,
+                .default => c.IROHZ_RELAY_DEFAULT,
+                .staging => c.IROHZ_RELAY_STAGING,
+                .custom => c.IROHZ_RELAY_CUSTOM,
+            },
+            .relay_urls = relay_list.ptr,
+            .relay_urls_len = relay_list.len,
+            .n0_dns = opts.address_lookup.n0_dns,
+            .mdns = opts.address_lookup.mdns,
+        };
+        const out = try op.call(io, .none, diag, c.irohz_endpoint_bind, .{ rt.handle, &copts });
+        return .{ .rt = rt, .handle = @ptrCast(out.?) };
     }
 
-    fn parseV4(s: [:0]const u8) AddrError!*c.SocketAddrV4_t {
-        var p: ?*c.SocketAddrV4_t = c.socket_addr_v4_default();
-        errdefer c.socket_addr_v4_free(p);
-        try addr_mod.check(c.socket_addr_v4_from_string(s.ptr, &p));
-        return p.?;
-    }
-
-    fn parseV6(s: [:0]const u8) AddrError!*c.SocketAddrV6_t {
-        var p: ?*c.SocketAddrV6_t = c.socket_addr_v6_default();
-        errdefer c.socket_addr_v6_free(p);
-        try addr_mod.check(c.socket_addr_v6_from_string(s.ptr, &p));
-        return p.?;
-    }
-
-    /// Closes all connections gracefully, then frees the endpoint. Can block
-    /// for a few seconds if peers are unreachable. Free all streams first.
+    /// Frees the endpoint without closing it. Call `close` first, it waits
+    /// for peers and so needs an `Io`.
     pub fn deinit(ep: Endpoint) void {
-        c.endpoint_close(ep.handle);
+        c.irohz_endpoint_free(ep.handle);
     }
 
-    /// This endpoint's id and the addresses it can currently be reached at.
-    pub fn addr(ep: Endpoint) Error!EndpointAddr {
-        const h: ?*c.Endpoint_t = ep.handle;
-        var raw = c.endpoint_addr_default();
-        errdefer c.endpoint_addr_free(raw);
-        try check(c.endpoint_addr(&h, &raw));
-        return .{ .raw = raw };
+    /// Closes gracefully. Pending accepts complete with `error.Closed`.
+    pub fn close(ep: Endpoint, io: Io, diag: ?*Diagnostics) Error!void {
+        _ = try op.call(io, .none, diag, c.irohz_endpoint_close, .{ ep.rt.handle, ep.handle });
     }
 
-    /// Waits until a relay server has accepted the endpoint. Always times out
-    /// with `relay_mode = .disabled`.
-    pub fn online(ep: Endpoint, timeout_ms: u64) Error!void {
-        const h: ?*c.Endpoint_t = ep.handle;
-        try check(c.endpoint_online(&h, timeout_ms));
+    /// Waits until a relay server has accepted the endpoint. Never completes
+    /// with `relay = .disabled`, so pass a timeout.
+    pub fn online(ep: Endpoint, io: Io, timeout: Io.Timeout, diag: ?*Diagnostics) Error!void {
+        _ = try op.call(io, timeout, diag, c.irohz_endpoint_online, .{ ep.rt.handle, ep.handle });
     }
 
     /// Tells the endpoint the network may have changed. Mostly needed on Android.
-    pub fn networkChange(ep: Endpoint) void {
-        const h: ?*c.Endpoint_t = ep.handle;
-        c.endpoint_network_change(&h);
+    pub fn networkChange(ep: Endpoint, io: Io, diag: ?*Diagnostics) Error!void {
+        _ = try op.call(io, .none, diag, c.irohz_endpoint_network_change, .{ ep.rt.handle, ep.handle });
     }
 
-    /// Connects to `remote` using `alpn`. Blocks the current thread.
-    pub fn connect(ep: Endpoint, alpn: []const u8, remote: *const EndpointAddr) Error!Connection {
-        const h: ?*c.Endpoint_t = ep.handle;
-        const conn: Connection = .alloc();
-        errdefer conn.deinit();
-        const ch: ?*c.Connection_t = conn.handle;
-        // endpoint_connect takes over the addr, so hand it a copy.
-        try check(c.endpoint_connect(&h, util.sliceRef(alpn), remote.clone().raw, &ch));
-        return conn;
+    pub fn id(ep: Endpoint) PublicKey {
+        var out: PublicKey = undefined;
+        c.irohz_endpoint_id(ep.handle, &out.bytes);
+        return out;
     }
 
-    /// Accepts the next incoming connection, which must use `alpn`. Blocks the current thread.
-    pub fn accept(ep: Endpoint, alpn: []const u8) Error!Connection {
-        const h: ?*c.Endpoint_t = ep.handle;
-        const conn: Connection = .alloc();
-        errdefer conn.deinit();
-        const ch: ?*c.Connection_t = conn.handle;
-        try check(c.endpoint_accept(&h, util.sliceRef(alpn), &ch));
-        return conn;
+    /// Every bound socket as `ip:port`. Free with `freeStrings`.
+    pub fn boundAddrs(ep: Endpoint, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return takeStrings(gpa, c.irohz_endpoint_bound_addrs(ep.handle).?);
     }
 
-    pub const Accepted = struct {
-        conn: Connection,
-        /// Free with `deinit`.
-        alpn: util.RustBuffer,
-    };
-
-    /// Accepts the next incoming connection with any of the configured ALPNs.
-    /// Blocks the current thread.
-    pub fn acceptAny(ep: Endpoint) Error!Accepted {
-        const h: ?*c.Endpoint_t = ep.handle;
-        const conn: Connection = .alloc();
-        errdefer conn.deinit();
-        const ch: ?*c.Connection_t = conn.handle;
-        var alpn: util.RustBuffer = .empty();
-        errdefer alpn.deinit();
-        try check(c.endpoint_accept_any(&h, &alpn.raw, &ch));
-        return .{ .conn = conn, .alpn = alpn };
-    }
-};
-
-/// An established connection. End it with exactly one of `close`, `closed` or `deinit`.
-pub const Connection = struct {
-    handle: *c.Connection_t,
-
-    fn alloc() Connection {
-        return .{ .handle = c.connection_default().? };
+    /// The addresses this endpoint can currently be reached at. Free with `EndpointAddr.deinit`.
+    pub fn addr(ep: Endpoint, gpa: Allocator) Allocator.Error!EndpointAddr {
+        var ips: ?*c.irohz_strings = null;
+        var relays: ?*c.irohz_strings = null;
+        c.irohz_endpoint_addr(ep.handle, &ips, &relays);
+        const ip_addrs = takeStrings(gpa, ips.?) catch |e| {
+            c.irohz_strings_free(relays);
+            return e;
+        };
+        errdefer freeStrings(gpa, ip_addrs);
+        return .{ .id = ep.id(), .ip_addrs = ip_addrs, .relay_urls = try takeStrings(gpa, relays.?) };
     }
 
-    /// Frees the connection without closing it.
-    pub fn deinit(conn: Connection) void {
-        c.connection_free(conn.handle);
+    pub fn connect(
+        ep: Endpoint,
+        io: Io,
+        remote: EndpointAddr,
+        alpn: []const u8,
+        timeout: Io.Timeout,
+        diag: ?*Diagnostics,
+    ) Error!Connection {
+        var ips: [EndpointAddr.max_addrs]c.irohz_bytes = undefined;
+        var relays: [EndpointAddr.max_addrs]c.irohz_bytes = undefined;
+        const ip_list = try byteList(&ips, remote.ip_addrs, "ip addrs", diag);
+        const relay_list = try byteList(&relays, remote.relay_urls, "relay urls", diag);
+        const caddr: c.irohz_addr = .{
+            .id = &remote.id.bytes,
+            .ip_addrs = ip_list.ptr,
+            .ip_addrs_len = ip_list.len,
+            .relay_urls = relay_list.ptr,
+            .relay_urls_len = relay_list.len,
+        };
+        const out = try op.call(io, timeout, diag, c.irohz_endpoint_connect, .{ ep.rt.handle, ep.handle, &caddr, op.bytes(alpn) });
+        return .{ .rt = ep.rt, .handle = @ptrCast(out.?) };
     }
 
-    /// Closes the connection with code 0 and frees it.
-    pub fn close(conn: Connection) void {
-        c.connection_close(conn.handle);
-    }
-
-    /// Waits for the connection to be closed, then frees it, also on error.
-    /// Blocks the current thread.
-    pub fn closed(conn: Connection) Error!void {
-        try check(c.connection_closed(conn.handle));
-    }
-
-    pub fn openUni(conn: Connection) Error!SendStream {
-        const h: ?*c.Connection_t = conn.handle;
-        const send: SendStream = .alloc();
-        errdefer send.deinit();
-        var sh: ?*c.SendStream_t = send.handle;
-        try check(c.connection_open_uni(&h, &sh));
-        return send;
-    }
-
-    pub fn openBi(conn: Connection) Error!BiStream {
-        const h: ?*c.Connection_t = conn.handle;
-        const bi: BiStream = .{ .send = .alloc(), .recv = .alloc() };
-        errdefer bi.send.deinit();
-        errdefer bi.recv.deinit();
-        var sh: ?*c.SendStream_t = bi.send.handle;
-        var rh: ?*c.RecvStream_t = bi.recv.handle;
-        try check(c.connection_open_bi(&h, &sh, &rh));
-        return bi;
-    }
-
-    pub fn acceptUni(conn: Connection) Error!RecvStream {
-        const h: ?*c.Connection_t = conn.handle;
-        const recv: RecvStream = .alloc();
-        errdefer recv.deinit();
-        var rh: ?*c.RecvStream_t = recv.handle;
-        try check(c.connection_accept_uni(&h, &rh));
-        return recv;
-    }
-
-    /// Accepts a stream the peer opened with `openBi`. The peer has to send
-    /// data before the stream shows up here.
-    pub fn acceptBi(conn: Connection) Error!BiStream {
-        const h: ?*c.Connection_t = conn.handle;
-        const bi: BiStream = .{ .send = .alloc(), .recv = .alloc() };
-        errdefer bi.send.deinit();
-        errdefer bi.recv.deinit();
-        var sh: ?*c.SendStream_t = bi.send.handle;
-        var rh: ?*c.RecvStream_t = bi.recv.handle;
-        try check(c.connection_accept_bi(&h, &sh, &rh));
-        return bi;
-    }
-
-    /// Round trip time of the selected path in milliseconds. 0 if no path is selected.
-    pub fn rttMs(conn: Connection) u64 {
-        const h: ?*c.Connection_t = conn.handle;
-        return c.connection_rtt(&h);
-    }
-
-    /// Ratio of lost to sent packets on the selected path.
-    pub fn packetLoss(conn: Connection) f64 {
-        const h: ?*c.Connection_t = conn.handle;
-        return c.connection_packet_loss(&h);
-    }
-
-    /// null if datagrams are unsupported by the peer or disabled locally.
-    pub fn maxDatagramSize(conn: Connection) ?usize {
-        const h: ?*c.Connection_t = conn.handle;
-        const n = c.connection_max_datagram_size(&h);
-        return if (n == 0) null else n;
-    }
-
-    /// Sends an unreliable datagram of at most `maxDatagramSize` bytes.
-    pub fn sendDatagram(conn: Connection, data: []const u8) Error!void {
-        const h: ?*c.Connection_t = conn.handle;
-        try check(c.connection_write_datagram(&h, util.sliceRef(data)));
-    }
-
-    /// Blocks the current thread until a datagram arrives.
-    pub fn readDatagram(conn: Connection) Error!util.RustBuffer {
-        const h: ?*c.Connection_t = conn.handle;
-        var buf: util.RustBuffer = .empty();
-        errdefer buf.deinit();
-        try check(c.connection_read_datagram(&h, &buf.raw));
-        return buf;
-    }
-
-    pub fn readDatagramTimeout(conn: Connection, timeout_ms: u64) Error!util.RustBuffer {
-        const h: ?*c.Connection_t = conn.handle;
-        var buf: util.RustBuffer = .empty();
-        errdefer buf.deinit();
-        try check(c.connection_read_datagram_timeout(&h, &buf.raw, timeout_ms));
-        return buf;
+    pub fn accept(ep: Endpoint, io: Io, timeout: Io.Timeout, diag: ?*Diagnostics) Error!Connection {
+        const out = try op.call(io, timeout, diag, c.irohz_endpoint_accept, .{ ep.rt.handle, ep.handle });
+        return .{ .rt = ep.rt, .handle = @ptrCast(out.?) };
     }
 };

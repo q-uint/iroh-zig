@@ -1,0 +1,16 @@
+[package]
+name = "irohz"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+iroh = "1.0.0"
+iroh-mdns-address-lookup = "0.6.1"
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

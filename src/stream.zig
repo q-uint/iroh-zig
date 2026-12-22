@@ -1,95 +1,93 @@
+const std = @import("std");
+const Io = std.Io;
 const c = @import("c");
-const util = @import("util.zig");
-const endpoint = @import("endpoint.zig");
-const Error = endpoint.Error;
-const check = endpoint.check;
+const root = @import("root.zig");
+const Error = root.Error;
+const Diagnostics = root.Diagnostics;
+const op = @import("op.zig");
+const Runtime = op.Runtime;
 
-/// The sending half of a QUIC stream. End it with `finish` or `deinit`.
 pub const SendStream = struct {
-    handle: *c.SendStream_t,
+    rt: Runtime,
+    handle: *c.irohz_send,
 
-    pub fn alloc() SendStream {
-        return .{ .handle = c.send_stream_default().? };
+    pub fn deinit(s: SendStream) void {
+        c.irohz_send_free(s.handle);
     }
 
-    /// Frees the stream. Like `finish`, this ends the stream gracefully, but
-    /// errors are not reported. Free streams before the endpoint.
-    pub fn deinit(s: SendStream) void {
-        c.send_stream_free(s.handle);
+    pub fn write(s: SendStream, io: Io, data: []const u8, timeout: Io.Timeout, diag: ?*Diagnostics) Error!void {
+        _ = try op.call(io, timeout, diag, c.irohz_send_write, .{ s.rt.handle, s.handle, op.bytes(data) });
+    }
+
+    /// Ends the stream. Fails with `error.InvalidArgument` while a write is pending.
+    pub fn finish(s: SendStream, diag: ?*Diagnostics) Error!void {
+        var err: ?*c.irohz_error = null;
+        try op.check(c.irohz_send_finish(s.handle, &err), err, diag);
     }
 
     pub fn id(s: SendStream) u64 {
-        const h: ?*c.SendStream_t = s.handle;
-        return c.send_stream_id(&h);
-    }
-
-    /// Writes all of `data`. Blocks the current thread.
-    pub fn write(s: SendStream, data: []const u8) Error!void {
-        var h: ?*c.SendStream_t = s.handle;
-        try check(c.send_stream_write(&h, util.sliceRef(data)));
-    }
-
-    pub fn writeTimeout(s: SendStream, data: []const u8, timeout_ms: u64) Error!void {
-        var h: ?*c.SendStream_t = s.handle;
-        try check(c.send_stream_write_timeout(&h, util.sliceRef(data), timeout_ms));
-    }
-
-    /// Signals the end of the stream to the peer and frees the stream.
-    pub fn finish(s: SendStream) Error!void {
-        try check(c.send_stream_finish(s.handle));
+        return c.irohz_send_id(s.handle);
     }
 };
 
-/// The receiving half of a QUIC stream. Release it with `deinit`.
+/// Bytes owned by the FFI.
+pub const Buffer = struct {
+    handle: *c.irohz_buffer,
+
+    pub fn fromOp(out: ?*anyopaque) Buffer {
+        return .{ .handle = @ptrCast(out.?) };
+    }
+
+    pub fn bytes(b: Buffer) []const u8 {
+        var len: usize = 0;
+        const data = c.irohz_buffer_data(b.handle, &len);
+        return data[0..len];
+    }
+
+    pub fn deinit(b: Buffer) void {
+        c.irohz_buffer_free(b.handle);
+    }
+};
+
 pub const RecvStream = struct {
-    handle: *c.RecvStream_t,
+    rt: Runtime,
+    handle: *c.irohz_recv,
 
-    pub fn alloc() RecvStream {
-        return .{ .handle = c.recv_stream_default().? };
+    pub fn deinit(r: RecvStream) void {
+        c.irohz_recv_free(r.handle);
     }
 
-    /// Frees the stream. If it was not read to the end, the peer is told to
-    /// stop sending (code 0). Free streams before the endpoint.
-    pub fn deinit(s: RecvStream) void {
-        c.recv_stream_free(s.handle);
+    /// Returns 0 at the end of the stream. `buf` must not be empty.
+    pub fn read(r: RecvStream, io: Io, buf: []u8, timeout: Io.Timeout, diag: ?*Diagnostics) Error!usize {
+        var n: usize = 0;
+        _ = try op.call(io, timeout, diag, c.irohz_recv_read, .{ r.rt.handle, r.handle, buf.ptr, buf.len, &n });
+        return n;
     }
 
-    pub fn id(s: RecvStream) u64 {
-        const h: ?*c.RecvStream_t = s.handle;
-        return c.recv_stream_id(&h);
+    /// Fails with `error.Read` if the stream is longer than `limit`. A timeout
+    /// or cancel loses whatever was read so far.
+    pub fn readToEnd(r: RecvStream, io: Io, limit: usize, timeout: Io.Timeout, diag: ?*Diagnostics) Error!Buffer {
+        return .fromOp(try op.call(io, timeout, diag, c.irohz_recv_read_to_end, .{ r.rt.handle, r.handle, limit }));
     }
 
-    /// Reads into `buf` and returns the number of bytes read. 0 means the
-    /// stream has ended or `buf` is empty. Blocks the current thread.
-    pub fn read(s: RecvStream, buf: []u8) Error!usize {
-        var h: ?*c.RecvStream_t = s.handle;
-        const n = c.recv_stream_read(&h, util.sliceMut(buf));
-        if (n < 0) return error.ReadFailed;
-        return @intCast(n);
-    }
-
-    pub fn readTimeout(s: RecvStream, buf: []u8, timeout_ms: u64) Error!usize {
-        var h: ?*c.RecvStream_t = s.handle;
-        const n = c.recv_stream_read_timeout(&h, util.sliceMut(buf), timeout_ms);
-        return switch (n) {
-            -2 => error.Timeout,
-            -1 => error.ReadFailed,
-            else => @intCast(n),
-        };
-    }
-
-    /// Reads until the peer finishes the stream, up to `size_limit` bytes.
-    pub fn readToEnd(s: RecvStream, size_limit: usize, timeout_ms: u64) Error!util.RustBuffer {
-        var h: ?*c.RecvStream_t = s.handle;
-        var buf: util.RustBuffer = .empty();
-        errdefer buf.deinit();
-        try check(c.recv_stream_read_to_end_timeout(&h, &buf.raw, size_limit, timeout_ms));
-        return buf;
+    pub fn id(r: RecvStream) u64 {
+        return c.irohz_recv_id(r.handle);
     }
 };
 
-/// Both halves of a bidirectional stream.
 pub const BiStream = struct {
     send: SendStream,
     recv: RecvStream,
+
+    pub fn split(rt: Runtime, bi: ?*anyopaque) BiStream {
+        var send: ?*c.irohz_send = null;
+        var recv: ?*c.irohz_recv = null;
+        c.irohz_bi_split(@ptrCast(bi), &send, &recv);
+        return .{ .send = .{ .rt = rt, .handle = send.? }, .recv = .{ .rt = rt, .handle = recv.? } };
+    }
+
+    pub fn deinit(bi: BiStream) void {
+        bi.send.deinit();
+        bi.recv.deinit();
+    }
 };
