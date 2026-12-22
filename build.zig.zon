@@ -6,6 +6,31 @@
             .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#cfac21f3199b2b02ce3fd7db652aa456421fe4ab",
             .hash = "translate_c-2.0.2-Q_BUWvBNBwDnyehSiuAJmdFcMYHYGA-Jc3KiYdrV2Dqx",
         },
+        .irohz_aarch64_macos = .{
+            .url = "https://github.com/q-uint/iroh-zig/releases/download/ffi-v0.2.0/irohz-aarch64-macos.tar.gz",
+            .hash = "N-V-__8AAA3iKQS3pv6ivq2HvIb8s1FaqjwhqSfWU6Oo9mix",
+            .lazy = true,
+        },
+        .irohz_x86_64_linux_gnu = .{
+            .url = "https://github.com/q-uint/iroh-zig/releases/download/ffi-v0.2.0/irohz-x86_64-linux-gnu.tar.gz",
+            .hash = "N-V-__8AAJ-hTwYtWOcFRQMTl9y0tqsdLtoUDIjeJR_TxMVJ",
+            .lazy = true,
+        },
+        .irohz_aarch64_linux_gnu = .{
+            .url = "https://github.com/q-uint/iroh-zig/releases/download/ffi-v0.2.0/irohz-aarch64-linux-gnu.tar.gz",
+            .hash = "N-V-__8AAD2DdAaTOo3ygieBY-yRHej9qMnIUIFthZ9MEqPe",
+            .lazy = true,
+        },
+        .irohz_x86_64_linux_musl = .{
+            .url = "https://github.com/q-uint/iroh-zig/releases/download/ffi-v0.2.0/irohz-x86_64-linux-musl.tar.gz",
+            .hash = "N-V-__8AADdRTwYvgv9bjiX37djHHadxNGnBkBx5EARC29WA",
+            .lazy = true,
+        },
+        .irohz_aarch64_linux_musl = .{
+            .url = "https://github.com/q-uint/iroh-zig/releases/download/ffi-v0.2.0/irohz-aarch64-linux-musl.tar.gz",
+            .hash = "N-V-__8AAA83dQbcaAtAWIZtDwyIK-Sf9WQeaTL7tvOJpRdq",
+            .lazy = true,
+        },
     },
     .minimum_zig_version = "0.17.1",
     .paths = .{

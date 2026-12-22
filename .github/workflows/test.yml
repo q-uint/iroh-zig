@@ -24,4 +24,4 @@ jobs:
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           github_access_token: ${{ github.token }}
-      - run: nix develop -c zig build test ${{ matrix.zig_args }}
+      - run: nix develop -c zig build test -Dirohz-from-source ${{ matrix.zig_args }}

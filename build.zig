@@ -5,8 +5,23 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const lib = cargoStaticLib(b, target, b.path("ffi/Cargo.toml"), "irohz");
-    const header = b.path("ffi/irohz.h");
+    const from_source = b.option(
+        bool,
+        "irohz-from-source",
+        "Build libirohz from ffi/ with cargo instead of using the prebuilt archive",
+    ) orelse (prebuiltName(target.result) == null);
+
+    const ffi: struct { lib: std.Build.LazyPath, header: std.Build.LazyPath } = if (from_source) .{
+        .lib = cargoStaticLib(b, target, b.path("ffi/Cargo.toml"), "irohz"),
+        .header = b.path("ffi/irohz.h"),
+    } else prebuilt: {
+        // `null` means the lazy dependency still has to be fetched. The build
+        // runner fetches it and runs this function again.
+        const dep = b.lazyDependency(prebuiltName(target.result).?, .{}) orelse return;
+        break :prebuilt .{ .lib = dep.path("libirohz.a"), .header = dep.path("irohz.h") };
+    };
+    const lib = ffi.lib;
+    const header = ffi.header;
 
     const ffi_step = b.step("ffi", "Install libirohz.a and irohz.h");
     ffi_step.dependOn(&b.addInstallFile(lib, "lib/libirohz.a").step);
@@ -79,6 +94,27 @@ fn cargoStaticLib(b: *std.Build, target: std.Build.ResolvedTarget, manifest: std
     );
 
     return target_dir.path(b, b.fmt("{s}/release/lib{s}.a", .{ triple, name }));
+}
+
+/// The archive from the ffi-v* release for `t`. The gnu archives link against
+/// glibc 2.28, so older glibc targets build from source.
+fn prebuiltName(t: std.Target) ?[]const u8 {
+    return switch (t.os.tag) {
+        .macos => switch (t.cpu.arch) {
+            .aarch64 => "irohz_aarch64_macos",
+            else => null,
+        },
+        .linux => if (t.abi.isMusl()) switch (t.cpu.arch) {
+            .aarch64 => "irohz_aarch64_linux_musl",
+            .x86_64 => "irohz_x86_64_linux_musl",
+            else => null,
+        } else if (t.abi.isGnu() and t.os.version_range.linux.glibc.order(.{ .major = 2, .minor = 28, .patch = 0 }) != .lt) switch (t.cpu.arch) {
+            .aarch64 => "irohz_aarch64_linux_gnu",
+            .x86_64 => "irohz_x86_64_linux_gnu",
+            else => null,
+        } else null,
+        else => null,
+    };
 }
 
 fn rustTriple(t: std.Target) ?[]const u8 {
